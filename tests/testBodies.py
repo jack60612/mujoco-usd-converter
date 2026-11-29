@@ -437,6 +437,21 @@ class TestWorldWeldedBodies(ConverterTestCase):
         # The original frame prim and relationship remain available.
         self.assertTrue(self.stage.GetPrimAtPath(f"{self.root}/support/e0_wire0/e0_tie0_wire"))
 
+    def test_moving_site_joint_frames_preserve_position_and_rotation(self):
+        xforms = UsdGeom.XformCache()
+        site = self.stage.GetPrimAtPath(f"{self.root}/branch/e0_tie0_branch")
+        expected = xforms.GetLocalToWorldTransform(site)
+        for name, side in (("tie", 0), ("tie_reversed", 1), ("site_weld", 1)):
+            joint = UsdPhysics.Joint(self.stage.GetPrimAtPath(f"/world_welded_bodies/Physics/{name}"))
+            relationship = (joint.GetBody0Rel(), joint.GetBody1Rel())[side]
+            position = (joint.GetLocalPos0Attr(), joint.GetLocalPos1Attr())[side].Get()
+            rotation = (joint.GetLocalRot0Attr(), joint.GetLocalRot1Attr())[side].Get()
+            self.assertEqual(relationship.GetTargets(), [Sdf.Path(f"{self.root}/branch")])
+            local = Gf.Matrix4d(Gf.Rotation(Gf.Quatd(rotation)), Gf.Vec3d(position))
+            actual = local * xforms.GetLocalToWorldTransform(self.stage.GetPrimAtPath(relationship.GetTargets()[0]))
+            self.assertTrue(Gf.IsClose(actual.ExtractTranslation(), expected.ExtractTranslation(), 1e-6))
+            self.assertRotationsAlmostEqual(Gf.Quatf(actual.ExtractRotationQuat()), Gf.Quatf(expected.ExtractRotationQuat()))
+
     def test_static_weld_and_hinge_frames_include_rotation(self):
         xforms = UsdGeom.XformCache()
         for name, side, frame_path in (

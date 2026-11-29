@@ -6,7 +6,8 @@
   - Jointless bodies with no moving or mocap ancestor now remain static USD collider hierarchies, without `RigidBodyAPI` or redundant fixed joints
   - This preserves zero-density trellis wires as static geometry; authoring USD mass or density zero instead would request inferred mass, not disable it
   - Static body Xforms no longer receive inapplicable `MassAPI`; explicit and inferred body mass/inertia remain authored only for rigid bodies
-  - Body/site paths and local equality frames remain intact, including under transformed USD references; dynamic welded children and mocap hierarchies retain their rigid bodies
+  - Static body and site paths remain intact under transformed USD references; dynamic welded children and mocap hierarchies retain their rigid bodies
+  - Site equality endpoints on moving bodies target the rigid body with the site's position and orientation in the joint frame, satisfying USD joint validation while preserving the constraint geometry
   - Contact exclusions involving static bodies target only their own collider geoms, preserving exclusions without filtering descendant bodies; dynamic endpoints retain compact rigid-body targets
 
 - Fixed geom collision masks being lost when converting MuJoCo models ([#10](https://github.com/newton-physics/mujoco-usd-converter/issues/10))

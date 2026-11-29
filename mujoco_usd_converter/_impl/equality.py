@@ -4,7 +4,7 @@
 import mujoco
 import numpy as np
 import usdex.core
-from pxr import Gf, Tf, Usd, UsdGeom, Vt
+from pxr import Gf, Tf, Usd, UsdGeom, UsdPhysics, Vt
 
 from .data import ConversionData, Tokens
 from .numpy import convert_quatd, convert_vec3d
@@ -71,6 +71,16 @@ def get_joint_prims_and_anchor(equality: mujoco.MjsEquality, data: ConversionDat
     return body0, body1, anchor
 
 
+def site_joint_endpoint(site: Usd.Prim, data: ConversionData, xform_cache: UsdGeom.XformCache):
+    """Use a moving site's rigid body as the USD joint target, retaining the site frame."""
+    body = site.GetParent()
+    physics_body = data.content[Tokens.Physics].GetPrimAtPath(body.GetPath())
+    if physics_body and physics_body.HasAPI(UsdPhysics.RigidBodyAPI):
+        local = xform_cache.GetLocalToWorldTransform(site) * xform_cache.GetLocalToWorldTransform(body).GetInverse()
+        return body, Gf.Vec3f(local.ExtractTranslation()), Gf.Quatf(local.ExtractRotationQuat())
+    return site, Gf.Vec3f(0, 0, 0), Gf.Quatf.GetIdentity()
+
+
 def convert_equality(
     parent: Usd.Prim,
     name: str,
@@ -85,6 +95,10 @@ def convert_equality(
         body0, body1, anchor = get_joint_prims_and_anchor(equality, data)
         if not body0 or not body1:
             return equality_prim, False
+
+        if equality.objtype == mujoco.mjtObj.mjOBJ_SITE:
+            body0, site_pos0, site_rot0 = site_joint_endpoint(body0, data, xform_cache)
+            body1, site_pos1, site_rot1 = site_joint_endpoint(body1, data, xform_cache)
 
         if equality.objtype == mujoco.mjtObj.mjOBJ_BODY:
             # relpose specifies the relative pose of body2 relative to body1
@@ -118,11 +132,10 @@ def convert_equality(
             joint_prim.GetLocalPos1Attr().Set(anchor)
             joint_prim.GetLocalRot1Attr().Set(Gf.Quatf.GetIdentity())
         else:
-            # Since sites are meant to snap together with no offset, there should be no localPos0 or localPos1
-            joint_prim.GetLocalPos0Attr().Set(Gf.Vec3f(0, 0, 0))
-            joint_prim.GetLocalRot0Attr().Set(Gf.Quatf.GetIdentity())
-            joint_prim.GetLocalPos1Attr().Set(Gf.Vec3f(0, 0, 0))
-            joint_prim.GetLocalRot1Attr().Set(Gf.Quatf.GetIdentity())
+            joint_prim.GetLocalPos0Attr().Set(site_pos0)
+            joint_prim.GetLocalRot0Attr().Set(site_rot0)
+            joint_prim.GetLocalPos1Attr().Set(site_pos1)
+            joint_prim.GetLocalRot1Attr().Set(site_rot1)
 
         joint_prim.GetExcludeFromArticulationAttr().Set(True)
         set_schema_attribute(equality_prim, "physics:jointEnabled", equality.active)
@@ -137,18 +150,21 @@ def convert_equality(
         if not body0 or not body1:
             return equality_prim, False
 
+        if equality.objtype == mujoco.mjtObj.mjOBJ_SITE:
+            body0, site_pos0, site_rot0 = site_joint_endpoint(body0, data, xform_cache)
+            body1, site_pos1, site_rot1 = site_joint_endpoint(body1, data, xform_cache)
+
         equality_prim = parent.GetStage().DefinePrim(parent.GetPath().AppendChild(name))
 
         # Create a spherical joint between the two bodies or sites
         # anchor is in body0's frame for connect equalities
         frame = usdex.core.JointFrame(usdex.core.JointFrame.Space.Body0, anchor, Gf.Quatd.GetIdentity())
         joint_prim = usdex.core.definePhysicsSphericalJoint(equality_prim, body0, body1, frame, Gf.Vec3f(1.0, 0.0, 0.0))
-        # Since sites are meant to snap together with no offset, there should be no localPos0 or localPos1
         if equality.objtype == mujoco.mjtObj.mjOBJ_SITE:
-            joint_prim.GetLocalPos0Attr().Set(Gf.Vec3f(0, 0, 0))
-            joint_prim.GetLocalPos1Attr().Set(Gf.Vec3f(0, 0, 0))
-            joint_prim.GetLocalRot0Attr().Set(Gf.Quatf.GetIdentity())
-            joint_prim.GetLocalRot1Attr().Set(Gf.Quatf.GetIdentity())
+            joint_prim.GetLocalPos0Attr().Set(site_pos0)
+            joint_prim.GetLocalPos1Attr().Set(site_pos1)
+            joint_prim.GetLocalRot0Attr().Set(site_rot0)
+            joint_prim.GetLocalRot1Attr().Set(site_rot1)
 
         joint_prim.GetExcludeFromArticulationAttr().Set(True)
         set_schema_attribute(equality_prim, "physics:jointEnabled", equality.active)

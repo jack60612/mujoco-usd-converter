@@ -11,6 +11,21 @@ from tests.util.ConverterTestCase import ConverterTestCase
 
 class TestMesh(ConverterTestCase):
 
+    def test_inline_vertex_only_mesh(self):
+        path = pathlib.Path(self.tmpDir()) / "inline.xml"
+        path.write_text(
+            '<mujoco model="inline"><asset>'
+            '<mesh name="leaf" scale="2 3 4" vertex="0 0 0 1 0 0 0 1 0 0 0 1"/>'
+            '</asset><worldbody><geom name="leaf_geom" type="mesh" mesh="leaf"/></worldbody></mujoco>'
+        )
+        asset = mujoco_usd_converter.Converter().convert(path, self.tmpDir())
+        stage = Usd.Stage.Open(asset.path)
+        meshes = [UsdGeom.Mesh(prim) for prim in stage.Traverse() if prim.IsA(UsdGeom.Mesh)]
+        self.assertEqual(len(meshes), 1)
+        self.assertEqual(len(meshes[0].GetFaceVertexCountsAttr().Get()), 4)
+        points = sorted(tuple(round(v, 5) for v in point) for point in meshes[0].GetPointsAttr().Get())
+        self.assertEqual(points, [(0, 0, 0), (0, 0, 4), (0, 3, 0), (2, 0, 0)])
+
     def test_mesh_conversion(self):
         model_path = pathlib.Path("./tests/data/meshes.xml")
         model_name = model_path.stem

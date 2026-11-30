@@ -77,7 +77,8 @@ def site_joint_endpoint(site: Usd.Prim, data: ConversionData, xform_cache: UsdGe
     physics_body = data.content[Tokens.Physics].GetPrimAtPath(body.GetPath())
     if physics_body and physics_body.HasAPI(UsdPhysics.RigidBodyAPI):
         local = xform_cache.GetLocalToWorldTransform(site) * xform_cache.GetLocalToWorldTransform(body).GetInverse()
-        return body, Gf.Vec3f(local.ExtractTranslation()), Gf.Quatf(local.ExtractRotationQuat())
+        # Site visualization may scale its prim; scale is not part of the joint frame.
+        return body, Gf.Vec3f(local.ExtractTranslation()), Gf.Quatf(Gf.Transform(local).GetRotation().GetQuat())
     return site, Gf.Vec3f(0, 0, 0), Gf.Quatf.GetIdentity()
 
 

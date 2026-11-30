@@ -450,7 +450,9 @@ class TestWorldWeldedBodies(ConverterTestCase):
             local = Gf.Matrix4d(Gf.Rotation(Gf.Quatd(rotation)), Gf.Vec3d(position))
             actual = local * xforms.GetLocalToWorldTransform(self.stage.GetPrimAtPath(relationship.GetTargets()[0]))
             self.assertTrue(Gf.IsClose(actual.ExtractTranslation(), expected.ExtractTranslation(), 1e-6))
-            self.assertRotationsAlmostEqual(Gf.Quatf(actual.ExtractRotationQuat()), Gf.Quatf(expected.ExtractRotationQuat()))
+            self.assertRotationsAlmostEqual(
+                Gf.Quatf(Gf.Transform(actual).GetRotation().GetQuat()), Gf.Quatf(Gf.Transform(expected).GetRotation().GetQuat())
+            )
 
     def test_static_weld_and_hinge_frames_include_rotation(self):
         xforms = UsdGeom.XformCache()

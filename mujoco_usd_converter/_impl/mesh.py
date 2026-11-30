@@ -48,8 +48,8 @@ def get_mesh_name(mesh: mujoco.MjsMesh) -> str:
 
 def convert_mesh(prim: Usd.Prim, mesh: mujoco.MjsMesh, data: ConversionData):
     if not mesh.file:
-        # FUTURE: support inline meshes
-        raise Tf.RaiseRuntimeError(f"Mesh {mesh.name} has no file")
+        convert_inline_mesh(prim, mesh, data)
+        return
 
     mesh_file = pathlib.Path(data.spec.modelfiledir) / pathlib.Path(mesh.compiler.meshdir) / pathlib.Path(mesh.file)
     if not mesh_file.exists():
@@ -65,6 +65,28 @@ def convert_mesh(prim: Usd.Prim, mesh: mujoco.MjsMesh, data: ConversionData):
         )
 
     set_transform(mesh_prim, mesh, data.spec)
+
+
+def convert_inline_mesh(prim: Usd.Prim, mesh: mujoco.MjsMesh, data: ConversionData) -> UsdGeom.Mesh:
+    """Use MuJoCo's compiled faces, including its generated hull for vertex-only meshes."""
+    model = data.get_model()
+    mesh_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_MESH, mesh.name) if mesh.name else mesh.id
+    vertex_start, vertex_count = model.mesh_vertadr[mesh_id], model.mesh_vertnum[mesh_id]
+    face_start, face_count = model.mesh_faceadr[mesh_id], model.mesh_facenum[mesh_id]
+    vertices = np.asarray(model.mesh_vert[vertex_start : vertex_start + vertex_count], dtype=np.float64)
+    faces = np.asarray(model.mesh_face[face_start : face_start + face_count], dtype=np.int32)
+    rotation = np.empty(9)
+    mujoco.mju_quat2Mat(rotation, model.mesh_quat[mesh_id])
+    points = vertices @ rotation.reshape(3, 3).T + model.mesh_pos[mesh_id]
+    usd_mesh = usdex.core.definePolyMesh(
+        prim,
+        Vt.IntArray([3] * len(faces)),
+        Vt.IntArray.FromNumpy(faces.reshape(-1)),
+        Vt.Vec3fArray.FromNumpy(points.astype(np.float32)),
+    )
+    if not usd_mesh:
+        Tf.RaiseRuntimeError(f'Failed to convert inline mesh "{prim.GetPath()}"')
+    return usd_mesh
 
 
 def convert_stl(prim: Usd.Prim, input_path: pathlib.Path) -> UsdGeom.Mesh:

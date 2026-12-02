@@ -247,3 +247,33 @@ class TestExcludes(ConverterTestCase):
         self.assertTrue(stage.GetPrimAtPath(f"{root}/b").HasAPI(UsdPhysics.FilteredPairsAPI))
         for name in ("a/moving_descendant", "b/dynamic_child", "empty/empty_child"):
             self.assertFalse(stage.GetPrimAtPath(f"{root}/{name}").HasAPI(UsdPhysics.FilteredPairsAPI))
+
+    def test_explicit_geom_pair_overrides_body_exclude(self):
+        model_path = pathlib.Path(self.tmpDir()) / "pair_override.xml"
+        model_path.write_text(
+            """<mujoco model="pair_override">
+              <default><geom type="sphere" size="0.1"/></default>
+              <worldbody>
+                <body name="a"><freejoint/><geom name="a1"/><geom name="a2" pos="0.3 0 0"/></body>
+                <body name="b" pos="1 0 0"><freejoint/><geom name="b1"/><geom name="b2" pos="0.3 0 0"/></body>
+              </worldbody>
+              <contact><exclude body1="a" body2="b"/><pair geom1="a1" geom2="b1"/></contact>
+            </mujoco>"""
+        )
+        with usdex.test.ScopedDiagnosticChecker(
+            self, [(Tf.TF_DIAGNOSTIC_WARNING_TYPE, ".*pairs are not supported")],
+            level=usdex.core.DiagnosticsLevel.eWarning,
+        ):
+            asset = mujoco_usd_converter.Converter().convert(model_path, self.tmpDir("converted"))
+        stage = Usd.Stage.Open(asset.path)
+        colliders = {prim.GetName(): prim for prim in stage.Traverse() if prim.HasAPI(UsdPhysics.CollisionAPI)}
+        paths = {name: prim.GetPath() for name, prim in colliders.items()}
+        actual = set()
+        for name, prim in colliders.items():
+            if prim.HasAPI(UsdPhysics.FilteredPairsAPI):
+                for target in UsdPhysics.FilteredPairsAPI(prim).GetFilteredPairsRel().GetTargets():
+                    actual.add(frozenset((paths[name], target)))
+        self.assertEqual(
+            actual,
+            {frozenset((paths[a], paths[b])) for a, b in (("a1", "b2"), ("a2", "b1"), ("a2", "b2"))},
+        )

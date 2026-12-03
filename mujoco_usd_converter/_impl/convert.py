@@ -74,6 +74,7 @@ class Converter:
             libraries={},
             references={},
             geom_targets={},
+            body_targets={},
             name_cache=usdex.core.NameCache(),
             scene=self.params.scene,
             comment=self.params.comment,

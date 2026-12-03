@@ -98,6 +98,7 @@ def convert_equality(
         equality_prim = parent.GetStage().DefinePrim(parent.GetPath().AppendChild(name))
         frame = usdex.core.JointFrame(usdex.core.JointFrame.Space.World, Gf.Vec3d(0, 0, 0), Gf.Quatd.GetIdentity())
         joint_prim = usdex.core.definePhysicsFixedJoint(equality_prim, body0, body1, frame)
+        joint_prim.CreateCollisionEnabledAttr(True)
 
         if equality.objtype == mujoco.mjtObj.mjOBJ_BODY:
             if ignore_relpose:
@@ -141,6 +142,7 @@ def convert_equality(
         # anchor is in body0's frame for connect equalities
         frame = usdex.core.JointFrame(usdex.core.JointFrame.Space.Body0, anchor, Gf.Quatd.GetIdentity())
         joint_prim = usdex.core.definePhysicsSphericalJoint(equality_prim, body0, body1, frame, Gf.Vec3f(1.0, 0.0, 0.0))
+        joint_prim.CreateCollisionEnabledAttr(True)
         # Since sites are meant to snap together with no offset, there should be no localPos0 or localPos1
         if equality.objtype == mujoco.mjtObj.mjOBJ_SITE:
             joint_prim.GetLocalPos0Attr().Set(Gf.Vec3f(0, 0, 0))

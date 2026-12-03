@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
+import mujoco
+
 from pxr import Sdf, Tf, Usd, UsdPhysics
 
 from .data import ConversionData, Tokens
@@ -9,8 +11,7 @@ __all__ = ["convert_excludes"]
 
 
 def convert_excludes(data: ConversionData):
-    if not data.spec.excludes:
-        return
+    body_pairs: dict[tuple[Sdf.Path, Sdf.Path], tuple[Usd.Prim, Usd.Prim]] = {}
     explicit: dict[Sdf.Path, set[Sdf.Path]] = {}
     for pair in data.spec.pairs:
         first, second = data.geom_targets.get(pair.geomname1), data.geom_targets.get(pair.geomname2)
@@ -24,9 +25,19 @@ def convert_excludes(data: ConversionData):
         if exclude.bodyname1 not in data.references[Tokens.PhysicsBodies] or exclude.bodyname2 not in data.references[Tokens.PhysicsBodies]:
             Tf.Warn(f"Body '{exclude.bodyname1}' or '{exclude.bodyname2}' not found for contact exclude")
             continue
-
         body1 = data.references[Tokens.PhysicsBodies][exclude.bodyname1].GetPrim()
         body2 = data.references[Tokens.PhysicsBodies][exclude.bodyname2].GetPrim()
+        body_pairs[tuple(sorted((body1.GetPath(), body2.GetPath())))] = (body1, body2)
+
+    # USD joint collisionEnabled is true so geom-specific exceptions survive.
+    # Recreate MuJoCo's implicit parent filter unless it was disabled in MJCF.
+    if not (data.spec.option.disableflags & int(mujoco.mjtDisableBit.mjDSBL_FILTERPARENT)):
+        for body, child in data.body_targets.items():
+            parent = data.body_targets.get(body.parent)
+            if parent is not None and parent.HasAPI(UsdPhysics.RigidBodyAPI):
+                body_pairs[tuple(sorted((parent.GetPath(), child.GetPath())))] = (parent, child)
+
+    for body1, body2 in body_pairs.values():
 
         # An explicit MJCF geom pair takes precedence over a body exclusion.
         # Expand only exclusions with such exceptions, retaining compact

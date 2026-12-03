@@ -33,6 +33,7 @@ class ConversionData:
     libraries: dict[Tokens, Usd.Stage]
     references: dict[Tokens, dict[str, Usd.Prim]]
     geom_targets: dict[str, Sdf.Path]
+    body_targets: dict[mujoco.MjsBody, Usd.Prim]
     name_cache: usdex.core.NameCache
     scene: bool
     comment: str

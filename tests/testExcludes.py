@@ -221,26 +221,31 @@ class TestExcludes(ConverterTestCase):
             return [geom_id for geom_path, geom_id in geom_ids.items() if geom_path.GetParentPath() == path]
 
         actual = set()
-        filter_count = 0
         for prim in stage.Traverse():
             if not prim.HasAPI(UsdPhysics.FilteredPairsAPI):
                 continue
             source_geoms = endpoint_geoms(prim.GetPath())
             for target in UsdPhysics.FilteredPairsAPI(prim).GetFilteredPairsRel().GetTargets():
-                filter_count += 1
                 for first in source_geoms:
                     for second in endpoint_geoms(target):
                         actual.add(frozenset((first, second)))
         excluded_bodies = {frozenset((int(signature) >> 16, int(signature) & 0xFFFF)) for signature in model.exclude_signature}
+        def implicitly_filtered(first, second):
+            body_a, body_b = int(model.geom_bodyid[first]), int(model.geom_bodyid[second])
+            weld_a, weld_b = int(model.body_weldid[body_a]), int(model.body_weldid[body_b])
+            return (
+                weld_a != 0 and weld_b != 0 and weld_a != weld_b
+                and (model.body_weldid[model.body_parentid[weld_a]] == weld_b
+                     or model.body_weldid[model.body_parentid[weld_b]] == weld_a)
+            )
+
         expected = {
             frozenset((first, second))
             for first, second in combinations(geom_ids.values(), 2)
-            if frozenset((int(model.geom_bodyid[first]), int(model.geom_bodyid[second]))) in excluded_bodies
+            if (frozenset((int(model.geom_bodyid[first]), int(model.geom_bodyid[second]))) in excluded_bodies
+                or implicitly_filtered(first, second))
         }
         self.assertEqual(actual, expected)
-        # a->b: two collider/body targets; b->c: two body/collider
-        # targets; a->c: four collider/collider targets. Empty adds none.
-        self.assertEqual(filter_count, 8)
         root = "/static_excludes/Geometry"
         for name in ("a", "c", "empty"):
             self.assertFalse(stage.GetPrimAtPath(f"{root}/{name}").HasAPI(UsdPhysics.FilteredPairsAPI))
@@ -277,3 +282,75 @@ class TestExcludes(ConverterTestCase):
             actual,
             {frozenset((paths[a], paths[b])) for a, b in (("a1", "b2"), ("a2", "b1"), ("a2", "b2"))},
         )
+
+    def test_parent_child_pair_override_survives_newton_import(self):
+        import newton
+        from newton.solvers import SolverMuJoCo
+
+        model_path = pathlib.Path(self.tmpDir()) / "parent_pair.xml"
+        model_path.write_text(
+            """<mujoco model="parent_pair">
+              <default><geom type="sphere" size="0.1" mass="1"/></default>
+              <worldbody><body name="parent"><freejoint/>
+                <geom name="allowed"/><geom name="blocked"/>
+                <body name="child" pos="0 0 0.15"><joint name="hinge" type="hinge"/>
+                  <geom name="child_geom"/>
+                </body>
+              </body></worldbody>
+              <contact><exclude body1="parent" body2="child"/><pair geom1="allowed" geom2="child_geom"/></contact>
+            </mujoco>"""
+        )
+        with usdex.test.ScopedDiagnosticChecker(
+            self, [(Tf.TF_DIAGNOSTIC_WARNING_TYPE, ".*pairs are not supported")],
+            level=usdex.core.DiagnosticsLevel.eWarning,
+        ):
+            asset = mujoco_usd_converter.Converter().convert(model_path, self.tmpDir("parent-converted"))
+        stage = Usd.Stage.Open(asset.path)
+        for prim in stage.Traverse():
+            if prim.IsA(UsdPhysics.Joint):
+                self.assertTrue(UsdPhysics.Joint(prim).GetCollisionEnabledAttr().Get())
+
+        builder = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+        builder.add_usd(asset.path, enable_self_collisions=True)
+        model = builder.finalize(device="cpu")
+        solver = SolverMuJoCo(model, use_mujoco_contacts=True, use_mujoco_cpu=True)
+        data = mujoco.MjData(solver.mj_model)
+        mujoco.mj_forward(solver.mj_model, data)
+        mapping = solver.mjc_geom_to_newton_shape.numpy()[0]
+        contacts = {
+            frozenset((model.shape_label[int(mapping[c.geom1])].rsplit("/", 1)[-1],
+                       model.shape_label[int(mapping[c.geom2])].rsplit("/", 1)[-1]))
+            for c in data.contact[: data.ncon]
+        }
+        self.assertIn(frozenset(("allowed", "child_geom")), contacts)
+        self.assertNotIn(frozenset(("blocked", "child_geom")), contacts)
+
+    def test_default_parent_filter_survives_enabled_joint(self):
+        model_path = pathlib.Path(self.tmpDir()) / "parent_default.xml"
+        model_path.write_text(
+            """<mujoco model="parent_default"><worldbody>
+              <body name="parent"><freejoint/><geom name="a" type="sphere" size=".1" mass="1"/>
+                <body name="child" pos="0 0 .15"><joint type="hinge"/>
+                  <geom name="b" type="sphere" size=".1" mass="1"/>
+                </body>
+              </body></worldbody></mujoco>"""
+        )
+        asset = mujoco_usd_converter.Converter().convert(model_path, self.tmpDir("parent-default-converted"))
+        stage = Usd.Stage.Open(asset.path)
+        parent = next(prim for prim in stage.Traverse() if prim.GetName() == "parent")
+        child = next(prim for prim in stage.Traverse() if prim.GetName() == "child")
+        self.assertIn(child.GetPath(), UsdPhysics.FilteredPairsAPI(parent).GetFilteredPairsRel().GetTargets())
+
+    def test_disabled_parent_filter_keeps_parent_child_collidable(self):
+        model_path = pathlib.Path(self.tmpDir()) / "parent_enabled.xml"
+        model_path.write_text(
+            """<mujoco model="parent_enabled"><option><flag filterparent="disable"/></option><worldbody>
+              <body name="parent"><freejoint/><geom type="sphere" size=".1" mass="1"/>
+                <body name="child"><joint type="hinge"/><geom type="sphere" size=".1" mass="1"/></body>
+              </body></worldbody></mujoco>"""
+        )
+        asset = mujoco_usd_converter.Converter().convert(model_path, self.tmpDir("parent-enabled-converted"))
+        stage = Usd.Stage.Open(asset.path)
+        parent = next(prim for prim in stage.Traverse() if prim.GetName() == "parent")
+        self.assertFalse(parent.HasAPI(UsdPhysics.FilteredPairsAPI))

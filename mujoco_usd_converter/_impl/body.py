@@ -119,6 +119,7 @@ def convert_body(parent: Usd.Prim, name: str, body: mujoco.MjsBody, data: Conver
 
     if body != data.spec.worldbody:
         body_over = data.content[Tokens.Physics].OverridePrim(body_prim.GetPath())
+        data.body_targets[body] = body_over
         data.references[Tokens.PhysicsBodies][body.name] = body_over
         world_welded = is_world_welded(body, data.spec.worldbody)
         if not world_welded:

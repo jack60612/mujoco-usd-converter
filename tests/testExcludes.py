@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pathlib
+import tempfile
 from itertools import combinations
 
 import mujoco
@@ -21,7 +22,7 @@ class TestExcludes(ConverterTestCase):
 
         with usdex.test.ScopedDiagnosticChecker(
             self,
-            [(Tf.TF_DIAGNOSTIC_WARNING_TYPE, ".*Body 'world' or 'world' not found for contact exclude")],
+            [(Tf.TF_DIAGNOSTIC_WARNING_TYPE, ".*Contact exclude cannot refer to the same body 'world'")],
             level=usdex.core.DiagnosticsLevel.eWarning,
         ):
             asset: Sdf.AssetPath = mujoco_usd_converter.Converter().convert(model_path, self.tmpDir())
@@ -221,29 +222,292 @@ class TestExcludes(ConverterTestCase):
             return [geom_id for geom_path, geom_id in geom_ids.items() if geom_path.GetParentPath() == path]
 
         actual = set()
-        filter_count = 0
         for prim in stage.Traverse():
             if not prim.HasAPI(UsdPhysics.FilteredPairsAPI):
                 continue
             source_geoms = endpoint_geoms(prim.GetPath())
             for target in UsdPhysics.FilteredPairsAPI(prim).GetFilteredPairsRel().GetTargets():
-                filter_count += 1
                 for first in source_geoms:
                     for second in endpoint_geoms(target):
                         actual.add(frozenset((first, second)))
         excluded_bodies = {frozenset((int(signature) >> 16, int(signature) & 0xFFFF)) for signature in model.exclude_signature}
+
+        def implicitly_filtered(first, second):
+            body_a, body_b = int(model.geom_bodyid[first]), int(model.geom_bodyid[second])
+            weld_a, weld_b = int(model.body_weldid[body_a]), int(model.body_weldid[body_b])
+            return (
+                weld_a != 0
+                and weld_b != 0
+                and weld_a != weld_b
+                and (
+                    model.body_weldid[model.body_parentid[weld_a]] == weld_b
+                    or model.body_weldid[model.body_parentid[weld_b]] == weld_a
+                )
+            )
+
         expected = {
             frozenset((first, second))
             for first, second in combinations(geom_ids.values(), 2)
             if frozenset((int(model.geom_bodyid[first]), int(model.geom_bodyid[second]))) in excluded_bodies
+            or implicitly_filtered(first, second)
         }
         self.assertEqual(actual, expected)
-        # a->b: two collider/body targets; b->c: two body/collider
-        # targets; a->c: four collider/collider targets. Empty adds none.
-        self.assertEqual(filter_count, 8)
         root = "/static_excludes/Geometry"
         for name in ("a", "c", "empty"):
             self.assertFalse(stage.GetPrimAtPath(f"{root}/{name}").HasAPI(UsdPhysics.FilteredPairsAPI))
         self.assertTrue(stage.GetPrimAtPath(f"{root}/b").HasAPI(UsdPhysics.FilteredPairsAPI))
         for name in ("a/moving_descendant", "b/dynamic_child", "empty/empty_child"):
             self.assertFalse(stage.GetPrimAtPath(f"{root}/{name}").HasAPI(UsdPhysics.FilteredPairsAPI))
+
+    def assert_native_contacts(self, model_path, expected, *, pair_warning=False, release=False):
+        try:
+            import newton
+            from newton.solvers import SolverMuJoCo
+        except ModuleNotFoundError as exc:
+            if exc.name != "newton":
+                raise
+            self.skipTest("Newton is not installed")
+
+        source = mujoco.MjModel.from_xml_path(str(model_path))
+        warnings = [(Tf.TF_DIAGNOSTIC_WARNING_TYPE, ".*explicit contact pair material properties.*")]
+        with usdex.test.ScopedDiagnosticChecker(
+            self, warnings if pair_warning else [], level=usdex.core.DiagnosticsLevel.eWarning
+        ):
+            asset = mujoco_usd_converter.Converter().convert(model_path, tempfile.mkdtemp(prefix="converted-", dir=self.tmpDir()))
+        stage = Usd.Stage.Open(asset.path)
+        for prim in stage.Traverse():
+            if prim.IsA(UsdPhysics.Joint):
+                self.assertTrue(UsdPhysics.Joint(prim).GetCollisionEnabledAttr().Get(), str(prim.GetPath()))
+
+        builder = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+        builder.add_usd(asset.path, enable_self_collisions=True)
+        newton_model = builder.finalize(device="cpu")
+        solver = SolverMuJoCo(newton_model, use_mujoco_contacts=True, use_mujoco_cpu=True)
+        converted = solver.mj_model
+        mapping = solver.mjc_geom_to_newton_shape.numpy()[0]
+        source_data = mujoco.MjData(source)
+        converted_data = mujoco.MjData(converted)
+        if release:
+            # SolverMuJoCo may add its own root welds; release only the
+            # imported equality, not these auxiliary constraints.
+            equality_map = solver.mjc_eq_to_newton_eq.numpy()[0]
+            authored_equalities = [i for i, target in enumerate(equality_map) if target >= 0]
+            self.assertEqual(len(authored_equalities), source.neq)
+        for active in ((True, False) if release else (True,)):
+            if release:
+                source_data.eq_active[:] = active
+                converted_data.eq_active[authored_equalities] = active
+            mujoco.mj_forward(source, source_data)
+            mujoco.mj_forward(converted, converted_data)
+            source_contacts = {
+                frozenset((source.geom(c.geom1).name, source.geom(c.geom2).name))
+                for c in source_data.contact[: source_data.ncon]
+            }
+            converted_contacts = {
+                frozenset(
+                    (
+                        newton_model.shape_label[int(mapping[c.geom1])].rsplit("/", 1)[-1],
+                        newton_model.shape_label[int(mapping[c.geom2])].rsplit("/", 1)[-1],
+                    )
+                )
+                for c in converted_data.contact[: converted_data.ncon]
+            }
+            self.assertEqual(source_contacts, expected)
+            self.assertEqual(converted_contacts, expected)
+
+    def make_compound_pair(self):
+        path = pathlib.Path(self.tmpDir()) / "compound_pair.xml"
+        path.write_text(
+            """<mujoco model="compound_pair">
+              <default><geom type="sphere" size=".1" mass="1"/></default>
+              <worldbody>
+                <body name="a"><freejoint/><geom name="a1"/><geom name="a2"/></body>
+                <body name="b" pos=".05 0 0"><freejoint/><geom name="b1"/><geom name="b2"/></body>
+              </worldbody>
+              <contact><exclude body1="a" body2="b"/><pair geom1="a1" geom2="b1"/></contact>
+            </mujoco>"""
+        )
+        return path
+
+    def assert_authored_geom_filters(self, path, pairs):
+        with usdex.test.ScopedDiagnosticChecker(
+            self,
+            [(Tf.TF_DIAGNOSTIC_WARNING_TYPE, ".*explicit contact pair material properties.*")],
+            level=usdex.core.DiagnosticsLevel.eWarning,
+        ):
+            asset = mujoco_usd_converter.Converter().convert(path, tempfile.mkdtemp(prefix="converted-", dir=self.tmpDir()))
+        stage = Usd.Stage.Open(asset.path)
+        colliders = {prim.GetName(): prim for prim in stage.Traverse() if prim.HasAPI(UsdPhysics.CollisionAPI)}
+        actual = {
+            frozenset((prim.GetPath(), target))
+            for prim in stage.Traverse()
+            if prim.HasAPI(UsdPhysics.FilteredPairsAPI)
+            for target in UsdPhysics.FilteredPairsAPI(prim).GetFilteredPairsRel().GetTargets()
+        }
+        expected = {
+            frozenset((colliders[first].GetPath(), colliders[second].GetPath()))
+            for first, second in pairs
+        }
+        self.assertEqual(actual, expected)
+
+    def test_compound_explicit_pair_authors_only_other_geom_filters(self):
+        self.assert_authored_geom_filters(self.make_compound_pair(), (("a1", "b2"), ("a2", "b1"), ("a2", "b2")))
+
+    def test_compound_explicit_pair_overrides_body_exclude(self):
+        path = self.make_compound_pair()
+        self.assert_native_contacts(path, {frozenset(("a1", "b1"))}, pair_warning=True)
+
+    def test_explicit_pair_overrides_parent_filter(self):
+        path = pathlib.Path(self.tmpDir()) / "parent_pair.xml"
+        path.write_text(
+            """<mujoco model="parent_pair">
+              <default><geom type="sphere" size=".1" mass="1"/></default>
+              <worldbody><body name="parent"><freejoint/>
+                <geom name="allowed"/><geom name="blocked"/>
+                <body name="child" pos=".05 0 0"><joint type="hinge"/><geom name="child_geom"/></body>
+              </body></worldbody>
+              <contact><exclude body1="parent" body2="child"/><pair geom1="allowed" geom2="child_geom"/></contact>
+            </mujoco>"""
+        )
+        self.assert_native_contacts(path, {frozenset(("allowed", "child_geom"))}, pair_warning=True)
+
+    def test_explicit_pair_overrides_weld_group_parent_filter(self):
+        path = pathlib.Path(self.tmpDir()) / "weld_group_pair.xml"
+        path.write_text(
+            """<mujoco model="weld_group_pair">
+              <default><geom type="sphere" size=".1" mass="1"/></default>
+              <worldbody><body name="parent"><freejoint/><geom name="parent_geom"/>
+                <body name="weld"><geom name="allowed"/><geom name="blocked"/></body>
+                <body name="child" pos=".05 0 0"><joint type="hinge"/><geom name="child_geom"/></body>
+              </body></worldbody>
+              <contact><pair geom1="allowed" geom2="child_geom"/></contact>
+            </mujoco>"""
+        )
+        self.assert_native_contacts(path, {frozenset(("allowed", "child_geom"))}, pair_warning=True)
+
+    def make_weld_groups(self, disabled):
+        path = pathlib.Path(self.tmpDir()) / "weld_groups.xml"
+        option = '<option><flag filterparent="disable"/></option>' if disabled else ""
+        path.write_text(
+            f"""<mujoco model="weld_groups">{option}
+              <default><geom type="sphere" size=".1" mass="1"/></default>
+              <worldbody><geom name="world_geom"/>
+                <body name="root"><freejoint/><geom name="root_geom"/>
+                  <body name="weld"><geom name="weld_geom"/></body>
+                  <body name="child" pos=".05 0 0"><joint type="hinge"/><geom name="child_geom"/>
+                    <body name="child_weld"><geom name="child_weld_geom"/></body>
+                  </body>
+                </body>
+              </worldbody></mujoco>"""
+        )
+        return path
+
+    def test_parent_filter_authors_adjacent_weld_groups_only(self):
+        for disabled in (False, True):
+            with self.subTest(filterparent_disabled=disabled):
+                path = self.make_weld_groups(disabled)
+                asset = mujoco_usd_converter.Converter().convert(path, tempfile.mkdtemp(prefix="converted-", dir=self.tmpDir()))
+                stage = Usd.Stage.Open(asset.path)
+                actual = {
+                    (str(prim.GetPath()), str(target))
+                    for prim in stage.Traverse()
+                    if prim.HasAPI(UsdPhysics.FilteredPairsAPI)
+                    for target in UsdPhysics.FilteredPairsAPI(prim).GetFilteredPairsRel().GetTargets()
+                }
+                root = "/weld_groups/Geometry/root"
+                expected = (
+                    {(root + first, root + second) for first in ("", "/weld") for second in ("/child", "/child/child_weld")}
+                    if not disabled
+                    else set()
+                )
+                self.assertEqual(actual, expected)
+
+    def test_parent_filter_applies_to_weld_groups_not_world(self):
+        for disabled in (False, True):
+            with self.subTest(filterparent_disabled=disabled):
+                path = self.make_weld_groups(disabled)
+                expected = {
+                    frozenset(("world_geom", name))
+                    for name in ("root_geom", "weld_geom", "child_geom", "child_weld_geom")
+                }
+                if disabled:
+                    expected.update(
+                        frozenset((first, second))
+                        for first in ("root_geom", "weld_geom")
+                        for second in ("child_geom", "child_weld_geom")
+                    )
+                self.assert_native_contacts(path, expected)
+
+    def make_world_pair(self):
+        path = pathlib.Path(self.tmpDir()) / "world_pair.xml"
+        path.write_text(
+            """<mujoco model="world_pair">
+              <default><geom type="sphere" size=".1" mass="1"/></default>
+              <worldbody><geom name="world_geom"/>
+                <body name="root" pos=".05 0 0"><freejoint/><geom name="allowed"/><geom name="blocked"/></body>
+              </worldbody>
+              <contact><exclude body1="world" body2="root"/><pair geom1="world_geom" geom2="allowed"/></contact>
+            </mujoco>"""
+        )
+        return path
+
+    def test_world_body_exclude_authors_only_other_geom_filters(self):
+        self.assert_authored_geom_filters(self.make_world_pair(), (("world_geom", "blocked"),))
+
+    def test_world_body_exclude_allows_explicit_geom_pair(self):
+        path = self.make_world_pair()
+        self.assert_native_contacts(path, {frozenset(("world_geom", "allowed"))}, pair_warning=True)
+
+    def test_world_body_exclude_keeps_other_static_body_contacts(self):
+        path = pathlib.Path(self.tmpDir()) / "world_exclude.xml"
+        path.write_text(
+            """<mujoco model="world_exclude">
+              <default><geom type="sphere" size=".1" mass="1"/></default>
+              <worldbody><geom name="world_geom"/>
+                <body name="static"><geom name="static_geom"/></body>
+                <body name="root" pos=".05 0 0"><freejoint/><geom name="root_geom"/></body>
+              </worldbody>
+              <contact><exclude body1="world" body2="root"/></contact>
+            </mujoco>"""
+        )
+        self.assert_native_contacts(path, {frozenset(("static_geom", "root_geom"))})
+
+    def make_equality_pair(self, kind):
+        path = pathlib.Path(self.tmpDir()) / f"{kind}_release.xml"
+        anchor = ' anchor="0 0 0"' if kind == "connect" else ""
+        path.write_text(
+            f"""<mujoco model="{kind}_release">
+              <default><geom type="sphere" size=".1" mass="1"/></default>
+              <worldbody>
+                <body name="a"><freejoint/><geom name="a_geom"/></body>
+                <body name="b" pos=".05 0 0"><freejoint/><geom name="b_geom"/></body>
+              </worldbody>
+              <equality><{kind} name="attachment" body1="a" body2="b"{anchor}/></equality>
+            </mujoco>"""
+        )
+        return path
+
+    def test_equality_joint_does_not_filter_active_or_released_contacts(self):
+        for kind in ("weld", "connect"):
+            with self.subTest(equality=kind):
+                path = self.make_equality_pair(kind)
+                model = mujoco.MjModel.from_xml_path(str(path))
+                data = mujoco.MjData(model)
+                asset = mujoco_usd_converter.Converter().convert(path, tempfile.mkdtemp(prefix="converted-", dir=self.tmpDir()))
+                stage = Usd.Stage.Open(asset.path)
+                joint = stage.GetPrimAtPath(f"/{kind}_release/Physics/attachment")
+                self.assertTrue(joint.HasAPI(f"MjcEquality{kind.capitalize()}API"))
+                self.assertTrue(UsdPhysics.Joint(joint).GetCollisionEnabledAttr().Get())
+                for active in (True, False):
+                    data.eq_active[:] = active
+                    mujoco.mj_forward(model, data)
+                    contacts = {
+                        frozenset((model.geom(c.geom1).name, model.geom(c.geom2).name)) for c in data.contact[: data.ncon]
+                    }
+                    self.assertEqual(contacts, {frozenset(("a_geom", "b_geom"))})
+
+    def test_equality_keeps_contacts_when_active_and_released(self):
+        for kind in ("weld", "connect"):
+            with self.subTest(equality=kind):
+                self.assert_native_contacts(self.make_equality_pair(kind), {frozenset(("a_geom", "b_geom"))}, release=True)

@@ -42,7 +42,8 @@ def convert_joints(parent: Usd.Prim, body: mujoco.MjsBody, data: ConversionData)
     if not body.joints:
         name = data.name_cache.getPrimName(parent, UsdPhysics.Tokens.PhysicsFixedJoint)
         frame = usdex.core.JointFrame(usdex.core.JointFrame.Space.Body1, Gf.Vec3d(0, 0, 0), Gf.Quatd.GetIdentity())
-        usdex.core.definePhysicsFixedJoint(parent, name, body0, body1, frame)
+        joint_prim = usdex.core.definePhysicsFixedJoint(parent, name, body0, body1, frame)
+        joint_prim.CreateCollisionEnabledAttr(True)
         return
 
     source_names = [get_joint_name(x) for x in body.joints]
@@ -61,6 +62,9 @@ def convert_joints(parent: Usd.Prim, body: mujoco.MjsBody, data: ConversionData)
         elif joint.type == mujoco.mjtJoint.mjJNT_FREE:
             # Bodies in USD are free by default, so we don't need to author a joint
             continue
+        # Geom-level FilteredPairsAPI, including MJCF pair exceptions, is
+        # authoritative; USD's default would suppress the entire body pair.
+        joint_prim.CreateCollisionEnabledAttr(True)
 
         if source_name and joint_prim.GetPrim().GetName() != source_name:
             usdex.core.setDisplayName(joint_prim.GetPrim(), source_name)

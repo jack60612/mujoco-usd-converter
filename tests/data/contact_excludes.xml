@@ -27,7 +27,7 @@
   </worldbody>
 
   <contact>
-    <!-- test an invalid name for body1, but one that still mjcf parses -->
+    <!-- invalid self-exclusion of the world body, which still MJCF parses -->
     <exclude body1="world" body2="world"/>
     <exclude body1="no_collide_A" body2="no_collide_B"/>
     <exclude body1="no_collide_A" body2="no_collide_C"/>

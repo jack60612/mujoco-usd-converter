@@ -75,6 +75,7 @@ class Converter:
             libraries={},
             references={},
             geom_targets={},
+            body_targets={},
             name_cache=usdex.core.NameCache(),
             scene=self.params.scene,
             openpbr=self.params.openpbr,
@@ -167,7 +168,7 @@ class Converter:
         if spec.skins:
             Tf.Warn("skins are not supported")
         if spec.pairs:
-            Tf.Warn("pairs are not supported")
+            Tf.Warn("explicit contact pair material properties and overrides of geom masks or weld filtering are not supported")
         if spec.sensors:
             Tf.Warn("sensors are not supported")
         # massscale 0 derives the mass factor from scale, so it only matters with a non-unit scale

@@ -327,6 +327,7 @@ class TestBodies(ConverterTestCase):
             libraries={},
             references={},
             geom_targets={},
+            body_targets={},
             name_cache=usdex.core.NameCache(),
             scene=False,
             openpbr=True,

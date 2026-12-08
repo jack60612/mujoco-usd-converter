@@ -10,7 +10,6 @@ from tests.util.ConverterTestCase import ConverterTestCase
 
 
 class TestPhysicsMaterials(ConverterTestCase):
-
     def test_physics_materials(self):
         model = pathlib.Path("./tests/data/physics_materials.xml")
         asset: Sdf.AssetPath = mujoco_usd_converter.Converter().convert(model, self.tmpDir())
@@ -142,3 +141,30 @@ class TestPhysicsMaterials(ConverterTestCase):
         materials_stage: Usd.Stage = Usd.Stage.Open(materials_layer_path.as_posix())
         visual_materials_scope = materials_stage.GetPrimAtPath("/physics_materials/Materials")
         self.assertEqual(len(visual_materials_scope.GetChildren()), 2)
+
+    def test_large_unique_materials_reuses_high_stiffness_and_avoids_quadratic_scan(self):
+        # High-stiffness solref values exceed float32 1e-6 precision when read back from USD,
+        # and distinct materials must still convert quickly without scanning existing prims.
+        count = 800
+        geom_lines = [
+            f'      <geom name="g_{i}" type="sphere" size="0.01" solref="{0.001 + (i // 2) * 1e-5:.8f} 1" friction="0.5 0.005 0.0001"/>'
+            for i in range(count)
+        ]
+        xml = '<mujoco model="many_materials">\n  <worldbody>\n    <body>\n' + "\n".join(geom_lines) + "\n    </body>\n  </worldbody>\n</mujoco>\n"
+        model_path = pathlib.Path(self.tmpDir()) / "many_materials.xml"
+        model_path.write_text(xml, encoding="utf-8")
+
+        asset: Sdf.AssetPath = mujoco_usd_converter.Converter().convert(model_path, pathlib.Path(self.tmpDir()) / "out")
+        stage: Usd.Stage = Usd.Stage.Open(asset.path)
+        physics_scope = stage.GetPrimAtPath("/many_materials/Physics")
+        materials = [child for child in physics_scope.GetChildren() if child.HasAPI(UsdPhysics.MaterialAPI)]
+        self.assertEqual(len(materials), count // 2)
+
+        for pair in range(count // 2):
+            p0 = UsdShade.MaterialBindingAPI(stage.GetPrimAtPath(f"/many_materials/Geometry/Body/g_{2 * pair}")).GetDirectBinding(
+                materialPurpose="physics"
+            )
+            p1 = UsdShade.MaterialBindingAPI(stage.GetPrimAtPath(f"/many_materials/Geometry/Body/g_{2 * pair + 1}")).GetDirectBinding(
+                materialPurpose="physics"
+            )
+            self.assertEqual(p0.GetMaterialPath(), p1.GetMaterialPath())

@@ -1,5 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
+import math
+from itertools import product
+
 import mujoco
 import numpy as np
 import usdex.core
@@ -363,6 +366,50 @@ def apply_physics(geom_prim: Usd.Prim, geom: mujoco.MjsGeom, data: ConversionDat
         usdex.core.bindPhysicsMaterial(geom_over, physics_material)
 
 
+_MATERIAL_TOLERANCE = 1e-6
+_MATERIAL_BUCKET_STEP = 4.0 * _MATERIAL_TOLERANCE
+
+
+def _material_coord_insert_key(value: float) -> int | float:
+    if not math.isfinite(value) or abs(value) >= 1e10:
+        return value
+    return math.floor(value / _MATERIAL_BUCKET_STEP)
+
+
+def _material_coord_query_keys(value: float) -> tuple[int | float, ...]:
+    if not math.isfinite(value) or abs(value) >= 1e10:
+        return (value,)
+    cell = math.floor(value / _MATERIAL_BUCKET_STEP)
+    if abs(value) >= 1e8:
+        return (cell - 1, cell, cell + 1)
+    rem = value - cell * _MATERIAL_BUCKET_STEP
+    if rem < 1.2 * _MATERIAL_TOLERANCE:
+        return (cell - 1, cell)
+    if rem > 2.8 * _MATERIAL_TOLERANCE:
+        return (cell, cell + 1)
+    return (cell,)
+
+
+def _seed_physics_material_cache(physics_scope: Usd.Prim, cache: dict) -> None:
+    entries: list[tuple[tuple[float, ...], UsdShade.Material]] = []
+    exact: dict[tuple[float, ...], UsdShade.Material] = {}
+    buckets: dict[tuple[int | float, ...], list[int]] = {}
+    for child in physics_scope.GetChildren():
+        if not child.HasAPI(UsdPhysics.MaterialAPI):
+            continue
+        physics_material = UsdPhysics.MaterialAPI(child.GetPrim())
+        material = UsdShade.Material(physics_material)
+        material_hash = hash_physics_material(physics_material)
+        idx = len(entries)
+        entries.append((material_hash, material))
+        exact.setdefault(material_hash, material)
+        key = tuple(_material_coord_insert_key(v) for v in material_hash)
+        buckets.setdefault(key, []).append(idx)
+    cache["entries"] = entries
+    cache["exact"] = exact
+    cache["buckets"] = buckets
+
+
 def acquire_physics_material(geom: mujoco.MjsGeom, data: ConversionData) -> UsdShade.Material:
     sliding_friction = geom.friction[0]
     torsional_friction = geom.friction[1]
@@ -370,15 +417,39 @@ def acquire_physics_material(geom: mujoco.MjsGeom, data: ConversionData) -> UsdS
     ke, kd = solref_to_stiffness_damping(geom.solref)
     material_hash = (sliding_friction, torsional_friction, rolling_friction, ke, kd)
 
-    # check for an existing physics material with the same values
+    # Check an indexed cache seeded from physics_scope once rather than rescanning
+    # USD attributes across all existing materials on every geom (O(N^2)).
     physics_scope = data.content[Tokens.Physics].GetDefaultPrim().GetChild(Tokens.Physics)
-    for child in physics_scope.GetChildren():
-        if child.HasAPI(UsdPhysics.MaterialAPI):
-            physics_material: UsdPhysics.MaterialAPI = UsdPhysics.MaterialAPI(child.GetPrim())
-            if _material_hash_close(material_hash, hash_physics_material(physics_material)):
-                return UsdShade.Material(physics_material)
+    cache = data.physics_materials
+    if "entries" not in cache:
+        _seed_physics_material_cache(physics_scope, cache)
+    exact: dict[tuple[float, ...], UsdShade.Material] = cache["exact"]
+    cached = exact.get(material_hash)
+    if cached is not None:
+        return cached
 
-    return create_physics_material(physics_scope, geom, data)
+    entries: list[tuple[tuple[float, ...], UsdShade.Material]] = cache["entries"]
+    buckets: dict[tuple[int | float, ...], list[int]] = cache["buckets"]
+    if not any(math.isnan(v) for v in material_hash):
+        candidates: list[int] = []
+        for key in product(*(_material_coord_query_keys(v) for v in material_hash)):
+            if hit := buckets.get(key):
+                candidates.extend(hit)
+        if candidates:
+            for idx in sorted(set(candidates)):
+                stored_hash, stored_material = entries[idx]
+                if _material_hash_close(material_hash, stored_hash):
+                    exact.setdefault(material_hash, stored_material)
+                    return stored_material
+
+    material = create_physics_material(physics_scope, geom, data)
+    idx = len(entries)
+    entries.append((material_hash, material))
+    exact.setdefault(material_hash, material)
+    if not any(math.isnan(v) for v in material_hash):
+        key = tuple(_material_coord_insert_key(v) for v in material_hash)
+        buckets.setdefault(key, []).append(idx)
+    return material
 
 
 def create_physics_material(physics_materials: Usd.Prim, geom: mujoco.MjsGeom, data: ConversionData) -> UsdShade.Material:

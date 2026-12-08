@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Any
 
 import mujoco
 import usdex.core
@@ -38,6 +39,7 @@ class ConversionData:
     scene: bool
     openpbr: bool
     comment: str
+    physics_materials: dict[str, Any] = field(default_factory=dict)
 
     def get_model(self) -> mujoco.MjModel:
         """Compile the spec on demand, caching the result. Raises if compilation fails.
